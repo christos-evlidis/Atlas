@@ -1,0 +1,25 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+
+# Secrets & local config
+.env
+*.env
+
+# Local models, dev notes, build artifacts & runtime logs
+.dev/
+.data/
+build/
+dist/
+*.spec
+project/src/models/
+.logs/
+*.log
+*.pids
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
