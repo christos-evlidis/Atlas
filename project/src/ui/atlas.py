@@ -62,6 +62,7 @@ class DynamicAtlas(QWidget):
 
     state_changed = pyqtSignal(str, str)
     reply_requested = pyqtSignal(str)
+    reply_streamed = pyqtSignal(str)
     reply_dismissed = pyqtSignal()
     cursor_hide_req = pyqtSignal()
     cursor_restore_req = pyqtSignal()
@@ -116,6 +117,7 @@ class DynamicAtlas(QWidget):
 
         self.state_changed.connect(self.handle_state_change)
         self.reply_requested.connect(self.show_reply_docked)
+        self.reply_streamed.connect(self.stream_reply_docked)
         self.reply_dismissed.connect(self.reply_atlas.dismiss)
         self.cursor_hide_req.connect(self.hide_cursor_now)
         self.cursor_restore_req.connect(self.restore_cursor_now)
@@ -138,6 +140,7 @@ class DynamicAtlas(QWidget):
             runner=self.warm_gui,
             on_state=lambda st, msg: self.state_changed.emit(st, msg),
             on_reply=lambda txt: self.reply_requested.emit(txt),
+            on_reply_stream=lambda txt: self.reply_streamed.emit(txt),
             on_dismiss=lambda: self.reply_dismissed.emit(),
             on_cursor_hide=lambda: self.cursor_hide_req.emit(),
             on_cursor_restore=lambda: self.cursor_restore_req.emit(),
@@ -152,6 +155,10 @@ class DynamicAtlas(QWidget):
 
     def show_reply_docked(self, text: str) -> None:
         self.reply_atlas.show_reply(text)
+        self.raise_()
+
+    def stream_reply_docked(self, text: str) -> None:
+        self.reply_atlas.stream_reply(text)
         self.raise_()
 
     def hide_cursor_now(self) -> None:
@@ -244,6 +251,7 @@ class DynamicAtlas(QWidget):
             self.surface.shadow.setBlurRadius(16.0)
             self.surface.shadow.setColor(QColor(12, 24, 48, 58))
 
+        self.reply_atlas.advance_animation()
         self.surface.shadow.setEnabled(not self.reply_atlas.is_absorbing())
         self.reply_atlas.sync_top_atlas(self._atlas_w.value, glow_rgb, ga * (0.88 + 0.12 * math.sin(now * 3.2)) if glow_rgb else 0.0)
 
@@ -280,10 +288,11 @@ class DynamicAtlas(QWidget):
         glow_g = int(round(158 * (1.0 - em) + 72 * em))
         glow_b = int(round(255 * (1.0 - em) + 96 * em))
 
+        p.setPen(Qt.PenStyle.NoPen)
+
         # When a reply atlas is absorbing into the top Atlas, ReplyAtlas renders the unified container.
         if not self.reply_atlas.is_absorbing():
             # Translucent frosted white-ice glass (Skydive Frost style).
-            p.setPen(Qt.PenStyle.NoPen)
             glass = QLinearGradient(px, py, px, py + ph)
             glass.setColorAt(0.0, QColor(255, 255, 255, 218))
             glass.setColorAt(0.55, QColor(242, 248, 255, 202))

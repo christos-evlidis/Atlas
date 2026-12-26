@@ -12,9 +12,16 @@ import httpx
 
 from ...agent.commands import parse_line
 from ...agent.prompt import load_agent_prompt, load_prompt
-from ...core.env import active_gemini_stt_model, active_gemini_uia_model, gemini_api_key
+from ...core.env import (
+    active_gemini_conversation_model,
+    active_gemini_router_model,
+    active_gemini_stt_model,
+    active_gemini_uia_model,
+    gemini_api_key,
+)
 from ...core.logger import log_flow
 from ...core.types import Frame, Message
+from ...core.win32 import foreground_window
 from ...screen.marks import encode_jpeg, prepare_vision_frame
 from ...screen.uia import UiaMap, scan_uia_map
 from ..base import Provider, ProviderError, StreamTiming
@@ -90,6 +97,7 @@ class GeminiProvider(Provider):
         self._task_audio_part: dict[str, Any] | None = None
         self.timing = StreamTiming()
         self._contents: list[dict[str, Any]] = []
+        self._conversation_contents: list[dict[str, Any]] = []
         self._history_summary: str = ""
         self._turn_modes: list[str] = []
         self._summary_task: asyncio.Task | None = None
@@ -135,24 +143,31 @@ class GeminiProvider(Provider):
             return
         t0 = time.monotonic()
 
-        async def warm_model(target: str) -> None:
+        async def warm_model(target: str, prompt_name: str = "agent") -> None:
             url = f"{_API_BASE}/{target}:generateContent"
             body = {
-                "systemInstruction": {"parts": [{"text": load_agent_prompt()}]},
+                "systemInstruction": {"parts": [{"text": load_prompt(prompt_name)}]},
                 "contents": [{"role": "user", "parts": [{"text": "ready"}]}],
                 "generationConfig": build_generation_config(target, 1),
             }
             await self.get_http_client().post(url, headers={"x-goog-api-key": key}, json=body)
-            log_flow("gemini_warm", f"{target} (cache primed)", elapsed_ms=(time.monotonic() - t0) * 1000)
+            log_flow("gemini_warm", f"{target} ({prompt_name} cache primed)", elapsed_ms=(time.monotonic() - t0) * 1000)
 
         async def warm_live_socket() -> None:
             if self.uses_live_audio:
                 await self._live.ensure_connected()
 
         uia_model = active_gemini_uia_model()
-        tasks = [warm_model(self.model), warm_live_socket()]
+        router_model = active_gemini_router_model()
+        conversation_model = active_gemini_conversation_model()
+        tasks = [
+            warm_model(self.model, "agent"),
+            warm_model(router_model, "router"),
+            warm_model(conversation_model, "conversation"),
+            warm_live_socket(),
+        ]
         if uia_model != self.model:
-            tasks.append(warm_model(uia_model))
+            tasks.append(warm_model(uia_model, "agent"))
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def refresh_summary_async(self, prior_summary: str, older_block: str) -> None:
@@ -259,6 +274,114 @@ class GeminiProvider(Provider):
         """Finalize the active Live STT stream and return the complete transcript."""
         self._pending_live_audio = False
         return (await self._live.finish_transcript()).strip()
+
+    def record_conversation_turn(self, user_text: str, assistant_text: str) -> None:
+        """Record a clean plain-text turn for conversation/router context without raw agent commands."""
+        u = user_text.strip()
+        a = assistant_text.strip()
+        if not u or not a:
+            return
+        self._conversation_contents.append({"role": "user", "parts": [{"text": u}]})
+        self._conversation_contents.append({"role": "model", "parts": [{"text": a}]})
+        if len(self._conversation_contents) > 10:
+            self._conversation_contents = self._conversation_contents[-10:]
+
+    async def classify_route(self, transcript: str) -> str:
+        """Classify transcript into 'conversation', 'agent', or 'exit' using the fast router model."""
+        key = gemini_api_key()
+        if not key or not transcript.strip():
+            return "agent"
+        t0 = time.monotonic()
+        model = active_gemini_router_model()
+        win = foreground_window()
+        recent_lines: list[str] = []
+        for turn in self._conversation_contents[-4:]:
+            role = "User" if turn.get("role") == "user" else "Atlas"
+            txt = " ".join(str(p.get("text", "")) for p in (turn.get("parts") or [])).strip()
+            if txt:
+                recent_lines.append(f"{role}: {txt[:160]}")
+        ctx_parts = [f"Active window: {win}"]
+        if recent_lines:
+            ctx_parts.append("Recent conversation:\n" + "\n".join(recent_lines))
+        ctx_parts.append(f"User just said: {transcript.strip()}")
+        body = {
+            "systemInstruction": {"parts": [{"text": load_prompt("router")}]},
+            "contents": [{"role": "user", "parts": [{"text": "\n\n".join(ctx_parts)}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 8,
+                "thinkingConfig": {"thinkingLevel": "LOW"},
+            },
+        }
+        route = "agent"
+        try:
+            resp = await self.get_http_client().post(
+                f"{_API_BASE}/{model}:generateContent",
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json=body,
+                timeout=httpx.Timeout(4.0, connect=2.0),
+            )
+            if resp.status_code < 400:
+                cands = (resp.json() or {}).get("candidates") or []
+                if cands:
+                    raw = "".join(
+                        str(p.get("text", ""))
+                        for p in (cands[0].get("content") or {}).get("parts") or []
+                        if p.get("text") and not p.get("thought")
+                    ).strip().upper()
+                    if "EXIT" in raw:
+                        route = "exit"
+                    elif "CONVERSATION" in raw:
+                        route = "conversation"
+        except Exception:
+            route = "agent"
+        log_flow("router", f"route={route} text={transcript[:60]!r}", elapsed_ms=(time.monotonic() - t0) * 1000)
+        return route
+
+    async def stream_conversation(self, transcript: str) -> AsyncIterator[str]:
+        """Stream a fast text-only conversational reply without UIA or screenshots."""
+        key = gemini_api_key()
+        if not key:
+            raise ProviderError("GEMINI_API_KEY is not set.")
+        model = active_gemini_conversation_model()
+        user_turn = {"role": "user", "parts": [{"text": transcript.strip()}]}
+        contents = list(self._conversation_contents[-10:]) + [user_turn]
+        body = {
+            "systemInstruction": {"parts": [{"text": load_prompt("conversation")}]},
+            "contents": contents,
+            "generationConfig": build_generation_config(model, 0),
+        }
+        full_reply = ""
+        async with self.get_http_client().stream(
+            "POST",
+            f"{_API_BASE}/{model}:streamGenerateContent?alt=sse",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json=body,
+        ) as resp:
+            if resp.status_code >= 400:
+                raise ProviderError(f"Gemini conversation error {resp.status_code}")
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(payload)
+                except Exception:
+                    continue
+                cands = data.get("candidates") or []
+                if not cands:
+                    continue
+                for part in (cands[0].get("content") or {}).get("parts") or []:
+                    if part.get("thought"):
+                        continue
+                    txt = part.get("text")
+                    if txt:
+                        full_reply += txt
+                        yield txt
+        if full_reply.strip():
+            self.record_conversation_turn(transcript.strip(), full_reply.strip())
 
     async def query_rest_uia(
         self,
@@ -560,6 +683,7 @@ class GeminiProvider(Provider):
         self._turn_modes.clear()
         self._last_uia_click = None
         self._contents.clear()
+        self._conversation_contents.clear()
         self.end_task()
         if self.uses_live_audio:
             if already_clean and self._live.is_clean_connected():

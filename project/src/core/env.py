@@ -55,3 +55,15 @@ def active_gemini_stt_model() -> str:
     """Live streaming speech-to-text model from ATLAS_GEMINI_STT_MODEL (default gemini-3.5-transcribe-live)."""
     load_env()
     return os.environ.get("ATLAS_GEMINI_STT_MODEL", "gemini-3.5-transcribe-live").strip()
+
+
+def active_gemini_router_model() -> str:
+    """Fast router classifier model from ATLAS_GEMINI_ROUTER_MODEL (default gemini-3.1-flash-lite)."""
+    load_env()
+    return os.environ.get("ATLAS_GEMINI_ROUTER_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+
+
+def active_gemini_conversation_model() -> str:
+    """Fast conversational reply model from ATLAS_GEMINI_CONVERSATION_MODEL (default gemini-3.5-flash-lite)."""
+    load_env()
+    return os.environ.get("ATLAS_GEMINI_CONVERSATION_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"

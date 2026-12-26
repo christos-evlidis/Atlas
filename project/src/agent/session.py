@@ -39,11 +39,13 @@ class AgentSession:
         on_cursor_restore: Callable[[], None],
         on_passthrough: Callable[[bool], None],
         on_drop_hide: Callable[[], None],
+        on_reply_stream: Callable[[str], None] | None = None,
     ) -> None:
         self.mic = mic
         self.runner = runner
         self._on_state = on_state
         self._on_reply = on_reply
+        self._on_reply_stream = on_reply_stream
         self._on_dismiss = on_dismiss
         self._on_cursor_hide = on_cursor_hide
         self._on_cursor_restore = on_cursor_restore
@@ -122,6 +124,11 @@ class AgentSession:
         def handle_output_line(line: str) -> None:
             nonlocal working
             line = line.rstrip()
+            if line.startswith("stream_reply: "):
+                msg_txt = clean_reply_text(line[len("stream_reply: "):].strip())
+                if msg_txt and self._on_reply_stream is not None:
+                    self._on_reply_stream(msg_txt)
+                return
             m_turn = _TURN_RE.match(line)
             if m_turn:
                 working = True
@@ -157,13 +164,9 @@ class AgentSession:
 
         deadline = time.monotonic() + max(0.0, reply_typing_s) + timeout_s
         wav: bytes | None = None
-        dismissed_prev_reply = not in_followup
         try:
             while time.monotonic() < deadline and not self._cancelled:
                 if self.mic.is_speaking:
-                    if not dismissed_prev_reply:
-                        self._on_dismiss()
-                        dismissed_prev_reply = True
                     deadline = max(deadline, time.monotonic() + 6.0)
                 remaining = max(0.05, deadline - time.monotonic())
                 try:

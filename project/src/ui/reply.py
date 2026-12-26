@@ -116,9 +116,10 @@ class ReplyAtlas(QWidget):
     CANVAS_W = 540
     ATLAS_H = 34.0
     ATLAS_STEP = 31.0  # 3px overlap + liquid fillets morph edges cleanly while keeping round caps
-    BASE_Y = 44.0  # Detached 10px below top Atlas at rest (top Atlas is at y=0..34)
+    TOP_PAD = 17.0  # Matches DynamicAtlas py=(68-34)/2 at window y=-6
+    BASE_Y = TOP_PAD + 44.0  # Detached 10px below top Atlas at rest (top Atlas is at y=17..51)
     MAX_ATLAS_W = 480.0
-    CANVAS_H = 420
+    CANVAS_H = 440
     _SNAP_SEP = 0.72
 
     def __init__(self, screen_w: int, screen_h: int) -> None:
@@ -134,21 +135,19 @@ class ReplyAtlas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
-        self.follow_anchor(screen_w // 2, 11)
+        self.follow_anchor(screen_w // 2, -6)
         self._surface = ReplySurface(self)
         self._surface.setGeometry(0, 0, self.CANVAS_W, self.CANVAS_H)
 
         self._font = QFont("Segoe UI Variable Display", 11, QFont.Weight.DemiBold)
         self._font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.25)
         self._items: list[_ReplyLineItem] = []
+        self._stream_active = False
         self._top_atlas_w = 112.0
         self._glow_rgb: tuple[int, int, int] | None = None
         self._glow_alpha = 0.0
         self._last_t = time.monotonic()
 
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self.advance_animation)
-        self._timer.start(16)
         self.hide()
 
     def is_active(self) -> bool:
@@ -197,10 +196,57 @@ class ReplyAtlas(QWidget):
         lines.append(cur)
         return lines[:10]
 
+    def stream_reply(self, text: str) -> None:
+        clean = " ".join(text.strip().split())
+        if not clean:
+            return
+        self._stream_active = True
+        fm = QFontMetrics(self._font)
+        now = time.monotonic()
+        lines = self.wrap_into_lines(clean)
+        for idx, ln in enumerate(lines):
+            tw = max(124.0, min(self.MAX_ATLAS_W, float(fm.horizontalAdvance(ln) + 38.0)))
+            if idx < len(self._items):
+                item = self._items[idx]
+                item.text = ln
+                item.target_w = tw
+                item.atlas_w.target = tw
+                item.shown_chars = float(len(ln))
+                item.stage = "open"
+                item.text_alpha.target = 1.0
+                item.dismiss_at = None
+                item.expire_at = now + item.ttl_s
+            else:
+                item = _ReplyLineItem(
+                    text=ln,
+                    target_w=tw,
+                    created_at=now,
+                    ttl_s=3.4 + idx * 0.85,
+                    stage="open",
+                    shown_chars=float(len(ln)),
+                )
+                item.text_alpha.value = 1.0
+                item.text_alpha.target = 1.0
+                item.atlas_w.value = 112.0
+                item.atlas_w.target = tw
+                item.offset_y.value = self.BASE_Y + max(0, idx - 1) * self.ATLAS_STEP
+                item.offset_y.target = self.BASE_Y + idx * self.ATLAS_STEP
+                item.expire_at = now + item.ttl_s
+                self._items.append(item)
+        if len(self._items) > len(lines):
+            self._items = self._items[: len(lines)]
+        if not self.isVisible():
+            self.show()
+
     def show_reply(self, text: str) -> None:
         clean = " ".join(text.strip().split())
         if not clean:
             self.dismiss()
+            return
+        if self._stream_active:
+            self.stream_reply(clean)
+            self._stream_active = False
+            log_flow("reply", clean)
             return
         log_flow("reply", clean)
 
@@ -289,7 +335,7 @@ class ReplyAtlas(QWidget):
                 item.stage = "absorbing"
                 item.text_alpha.target = 0.0
                 item.atlas_w.target = self._top_atlas_w
-                item.offset_y.target = 0.0  # Merges fluidly right back into the top Atlas container.
+                item.offset_y.target = self.TOP_PAD  # Merges fluidly right back into the top Atlas container.
 
             if item.stage == "open":
                 item.offset_y.target = y_cursor
@@ -305,7 +351,7 @@ class ReplyAtlas(QWidget):
             if item.stage == "open" and item.shown_chars < len(item.text):
                 item.shown_chars = min(float(len(item.text)), item.shown_chars + dt * 95.0)
 
-            done_absorbing = item.stage == "absorbing" and item.offset_y.value <= 2.5
+            done_absorbing = item.stage == "absorbing" and item.offset_y.value <= self.TOP_PAD + 2.5
             if not done_absorbing:
                 kept.append(item)
 
@@ -375,7 +421,7 @@ class ReplyAtlas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         top_pw = max(84.0, self._top_atlas_w)
-        top_box = ((self.CANVAS_W - top_pw) / 2.0, 0.0, top_pw, self.ATLAS_H)
+        top_box = ((self.CANVAS_W - top_pw) / 2.0, self.TOP_PAD, top_pw, self.ATLAS_H)
 
         # Group open/separating reply atlass together (detached from top Atlas at rest).
         reply_items: list[_ReplyLineItem] = []

@@ -187,7 +187,7 @@ class ContinuousMic:
                         self.on_speech_pause()
                     except Exception:
                         pass
-            silence_limit = 16 if self.active_mode else 5
+            silence_limit = 11 if self.active_mode else 5
             if self._silent_chunks >= silence_limit or len(self._frames) >= 500:
                 tail_floor = max(0.0003, self._noise_floor * 1.2)
                 end_idx = len(self._frames)

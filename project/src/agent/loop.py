@@ -87,6 +87,7 @@ class Brain:
         self.cursor = cursor
         self.cfg = config or BrainConfig()
         self.live_speech = live_speech
+        self.has_mutated = False
         self._norm1000 = self.cfg.coordinate_space == "norm1000"
 
     def to_pixels(self, x: float, y: float, frame: Frame) -> tuple[float, float]:
@@ -255,7 +256,7 @@ class Brain:
                 if cmd.verb == "wait":
                     delay_s = cmd.args["ms"] / 1000.0
                     if self.live_speech is not None and not self.live_speech.final:
-                        await self.live_speech.wait_change(delay_s)
+                        await self.live_speech.wait_change(max(delay_s, 1.5))
                     else:
                         await asyncio.sleep(delay_s)
                     last_cmds.append(cmd.as_written)
@@ -272,6 +273,7 @@ class Brain:
                     elif not ok:
                         feedback.append("Shell output (err): command failed")
                     mutated = True
+                    self.has_mutated = True
                     last_dispatch_t = self.clock.now()
                     return
 
@@ -285,8 +287,12 @@ class Brain:
                     launched_app = True
                 if cmd.verb in MUTATING_VERBS:
                     mutated = True
+                    self.has_mutated = True
                     last_dispatch_t = res.posted_t or self.clock.now()
 
+            aborted_stale = False
+            stream_buf = ""
+            last_streamed = ""
             try:
                 async for chunk in self.provider.stream(
                     [Message(role="user", content=prompt_text)],
@@ -295,12 +301,29 @@ class Brain:
                 ):
                     if self.killswitch.stopped:
                         break
+                    if still_speaking and self.live_speech is not None and self.live_speech.final and not mutated and not last_cmds:
+                        aborted_stale = True
+                        break
+                    if not still_speaking:
+                        stream_buf += chunk
+                        if "\n" in stream_buf:
+                            stream_buf = stream_buf.rsplit("\n", 1)[-1]
+                        stripped = stream_buf.lstrip()
+                        for prefix in ("done ", "say "):
+                            if stripped.startswith(prefix):
+                                partial = stripped[len(prefix):].strip().strip('"')
+                                if len(partial) > len(last_streamed):
+                                    last_streamed = partial
+                                    self.print(f"stream_reply: {partial}")
+                                break
                     for cmd in parser.feed(chunk):
                         await execute_command(cmd)
                         if turn_done is not None:
                             break
                     if turn_done is not None:
                         break
+                if aborted_stale:
+                    continue
                 if turn_done is None and not self.killswitch.stopped:
                     for cmd in parser.flush():
                         await execute_command(cmd)

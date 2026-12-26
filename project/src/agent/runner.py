@@ -71,6 +71,7 @@ class WarmGuiRunner:
         self._prescan_task: asyncio.Task | None = None
         self._live_channel: LiveSpeechChannel | None = None
         self._live_task: asyncio.Task | None = None
+        self._live_brain: Brain | None = None
         self._live_task_text: str = ""
         self._live_on_line: Callable[[str], None] | None = None
 
@@ -222,6 +223,41 @@ class WarmGuiRunner:
             self._live_channel = None
             return ("done", "I didn't hear you.")
 
+        already_mutated = (
+            self._live_task is not None
+            and not self._live_task.done()
+            and self._live_brain is not None
+            and self._live_brain.has_mutated
+        )
+        if transcript and not already_mutated and hasattr(self._provider, "classify_route"):
+            route = await self._provider.classify_route(transcript)
+            if route == "exit":
+                if self._live_task is not None and not self._live_task.done():
+                    self._live_task.cancel()
+                self._live_task = None
+                self._live_channel = None
+                return ("exit", "")
+            if route == "conversation":
+                if self._live_task is not None and not self._live_task.done():
+                    self._live_task.cancel()
+                self._live_task = None
+                self._live_channel = None
+                full_text = ""
+                try:
+                    async for chunk in self._provider.stream_conversation(transcript):
+                        full_text += chunk
+                        if self._live_on_line is not None and full_text.strip():
+                            self._live_on_line(f"stream_reply: {full_text}")
+                    return ("done", full_text.strip())
+                except Exception as exc:
+                    log_flow("warm_conversation_err", str(exc))
+                    return ("error", str(exc))
+
+        if self._live_task is not None and not self._live_task.done():
+            if self._live_brain is None or not self._live_brain.has_mutated:
+                self._live_task.cancel()
+                self._live_task = None
+
         if self._live_task is None:
             self._live_task = self._loop.create_task(
                 self.execute_task_async(
@@ -233,7 +269,10 @@ class WarmGuiRunner:
             )
         task = self._live_task
         try:
-            return await task
+            status, summary = await task
+            if transcript and status == "done" and summary and hasattr(self._provider, "record_conversation_turn"):
+                self._provider.record_conversation_turn(transcript, summary)
+            return (status, summary)
         finally:
             if self._live_task is task:
                 self._live_task = None
@@ -342,6 +381,7 @@ class WarmGuiRunner:
         )
 
         try:
+            self._live_brain = brain
             self._provider.set_next_audio(audio_wav)
             result = await brain.run(task_text)
             log_flow(
@@ -351,6 +391,8 @@ class WarmGuiRunner:
             )
             return (result.status, result.summary or result.error or "")
         finally:
+            if self._live_brain is brain:
+                self._live_brain = None
             self._killswitch = None
             capturer.stop()
             self._exec_backend.reset_pointer()
